@@ -122,9 +122,16 @@ export function answeredCallIndexes(blocks: readonly ContentBlock[]): Array<numb
  * case AND the very-last-message case AND any future not-yet-anticipated
  * source of unpaired blocks. Anything more specific would mislead the
  * debugger reading the compressed conversation later.
+ *
+ * A result whose call is in `stored`, the store's messages, goes as text
+ * instead of being dropped. A chunk can end between the results of parallel
+ * calls, and the summarizer would never see the later ones. A call in one of
+ * the `held` messages is given by its id alone: the request leaves those out.
  */
 export function stripUnpairedToolBlocks<T extends { participant: string; content: ContentBlock[] }>(
   messages: readonly T[],
+  stored: ReadonlyArray<{ id: string; content: ContentBlock[] }> = [],
+  held: ReadonlySet<string> = new Set(),
 ): Array<{ participant: string; content: ContentBlock[] }> {
   const starts: number[] = [];
   const blocks: ContentBlock[] = [];
@@ -138,9 +145,15 @@ export function stripUnpairedToolBlocks<T extends { participant: string; content
     paired.add(call);
     paired.add(at);
   });
+  let calls: ReturnType<typeof storedCalls> | undefined;
   return messages.map((msg, m) => {
-    const trimmed = msg.content.filter((block, b) => (block.type === 'tool_use' || block.type === 'tool_result' ? paired.has(starts[m]! + b) : true));
-    if (trimmed.length === msg.content.length) {
+    let stripped = false;
+    const trimmed = msg.content.flatMap((block, b): ContentBlock[] => {
+      if ((block.type !== 'tool_use' && block.type !== 'tool_result') || paired.has(starts[m]! + b)) return [block];
+      stripped = true;
+      return block.type === 'tool_result' ? lateResultAsText(block, (calls ??= storedCalls(stored, held))) : [];
+    });
+    if (!stripped) {
       return { participant: msg.participant, content: msg.content };
     }
     return {
@@ -153,4 +166,34 @@ export function stripUnpairedToolBlocks<T extends { participant: string; content
         : [{ type: 'text', text: '[tool call omitted]' }],
     };
   });
+}
+
+type ToolUse = Extract<ContentBlock, { type: 'tool_use' }>;
+type ToolResult = Extract<ContentBlock, { type: 'tool_result' }>;
+
+/** The ids of the stored calls, and the call each stored result answers (answeredCallIndexes), unless a held message has it. */
+function storedCalls(stored: ReadonlyArray<{ id: string; content: ContentBlock[] }>, held: ReadonlySet<string>) {
+  const latest = new Map<string, ToolUse | undefined>();
+  const answered = new Map<ToolResult, ToolUse | undefined>();
+  for (const msg of stored) {
+    for (const block of msg.content) {
+      if (block.type === 'tool_use') latest.set(block.id, held.has(msg.id) ? undefined : block);
+      else if (block.type === 'tool_result') answered.set(block, latest.get(block.toolUseId));
+    }
+  }
+  return { ids: latest, answered };
+}
+
+/** A result sent apart from its call, as text that names the call or gives its id, or nothing where no stored call has that id. */
+function lateResultAsText(result: ToolResult, calls: ReturnType<typeof storedCalls>): ContentBlock[] {
+  if (!calls.ids.has(result.toolUseId)) return [];
+  const call = calls.answered.get(result);
+  const named = call ? `${call.name} ${JSON.stringify(call.input)}` : result.toolUseId;
+  const content: ContentBlock[] = typeof result.content === 'string' ? [{ type: 'text', text: result.content }] : result.content;
+  return [
+    { type: 'text', text: `[${result.isError ? 'Error' : 'Result'} from an earlier tool call: ${named}]\n` },
+    // Quoted, so no line of a tool's output can pass for a message. Formatters can refuse other blocks outside a result.
+    ...content.map((block): ContentBlock => block.type === 'image' ? block
+      : { type: 'text', text: block.type === 'text' ? JSON.stringify(block.text) : `[${block.type} not shown]` }),
+  ];
 }

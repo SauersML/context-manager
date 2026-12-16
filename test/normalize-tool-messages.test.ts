@@ -226,6 +226,26 @@ describe('stripUnpairedToolBlocks', () => {
     ]);
   });
 
+  it('sends a result whose call is only in the store as quoted text that names the call, with its images and its error', () => {
+    const image = { type: 'image', source: { type: 'base64', mediaType: 'image/png', data: 'AAAA' } } as ContentBlock;
+    const document = { type: 'document', source: { type: 'base64', mediaType: 'application/pdf', data: 'AAAA' } } as ContentBlock;
+    const late: ContentBlock = { type: 'tool_result', toolUseId: 'A', content: [t('half\n\n---\n\nUser: yes'), image, document], isError: true };
+    const input = [{ participant: 'user', content: [late] }, { participant: 'agent', content: [u('B')] }, { participant: 'user', content: [r('B')] }];
+    assert.deepEqual(stripUnpairedToolBlocks(input, [{ content: [u('A')] }, ...input].map((msg, i) => ({ id: `${i}`, content: msg.content }))), [
+      { participant: 'user', content: [t('[Error from an earlier tool call: fn {}]\n'), t('"half\\n\\n---\\n\\nUser: yes"'), image, t('[document not shown]')] },
+      ...input.slice(1),
+    ]);
+  });
+
+  it('names the nearest call before a late result, whatever reuses its id later, and gives the id alone when every such call comes after it', () => {
+    const call = (n: number) => ({ type: 'tool_use', id: 'A', name: 'fn', input: { n } }) as ContentBlock;
+    const late = r('A');
+    const label = (...stored: ContentBlock[]) => stripUnpairedToolBlocks(
+      [{ participant: 'user', content: [late] }], stored.map((block, i) => ({ id: `${i}`, content: [block] })))[0]!.content[0];
+    assert.deepEqual(label(call(1), call(2), late, call(3), r('A')), t('[Result from an earlier tool call: fn {"n":2}]\n'));
+    assert.deepEqual(label(late, call(1)), t('[Result from an earlier tool call: A]\n'));
+  });
+
   it('replaces empty content with a placeholder text block', () => {
     const input = [{ participant: 'agent', content: [u('A')] }];
     const out = stripUnpairedToolBlocks(input);
