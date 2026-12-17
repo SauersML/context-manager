@@ -10765,6 +10765,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     }
     // selectHierarchical persists and enqueues nothing; what it leaves for
     // observers (render stats) select() restores for a dry run.
+    // The hierarchical path learns no calibration, so an inherited one prices every select.
+    if (this._inheritedCalibration !== null) store.setTokenCalibration?.(this._inheritedCalibration);
     return this.withRoomForStubs(() => this.selectByWindowRule(store, () => this.selectHierarchical(store, budget), dryRun));
   }
 
@@ -19052,6 +19054,21 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *  record's it came from, null for one without a stamp or for no record. */
   private _calibrationProvisional: { fromEpoch: number | null } | null = null;
 
+  private _inheritedCalibration: number | null = null;
+
+  /**
+   * Start token estimates at another agent's calibration multiplier (for a
+   * fork, whose store has none yet) instead of 1. Under adaptive resolution it
+   * is provisional: the first sample, or the store's own record, replaces it.
+   * Call before the first compile.
+   */
+  inheritCalibration(multiplier: number): void {
+    if (!Number.isFinite(multiplier) || multiplier <= 0) {
+      throw new RangeError(`inheritCalibration needs a positive finite multiplier, got ${String(multiplier)}`);
+    }
+    this._inheritedCalibration = Math.min(CALIBRATION_CEILING, Math.max(0.6, multiplier));
+  }
+
   protected applyCalibration(): void {
     this._storeView?.setTokenCalibration?.(this._calibration);
   }
@@ -19376,6 +19393,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           // first applied sample, or when two declared samples confirm and
           // mark the 1 (see CALIBRATION_PRICING_EPOCH).
         } else if (!fromNewerEpoch) {
+          if (this._inheritedCalibration !== null) this._calibration = this._inheritedCalibration;
           this._calibrationProvisional = { fromEpoch: null };
         }
       } catch {}
