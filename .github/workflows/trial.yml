@@ -1,0 +1,16 @@
+name: trial
+on:
+  push: { branches: ['trial/**'] }
+permissions: { contents: read }
+concurrency: { group: '${{ github.ref }}', cancel-in-progress: true }
+jobs:
+  same-size:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      - run: npm i -g bun@1.4.4
+      - run: |
+          for s in 0.10 0.15 0.20 0.22 0.25 0.30 0.35 0.40 0.50; do echo "slack $s"; SLACK=$s bun trial/run.mjs brook 50000 988; done
+          for s in 0.15 0.20 0.25 0.30; do echo "slack $s, another conversation"; SEED=77 SLACK=$s bun trial/run.mjs brook 50000 988; done
