@@ -1,0 +1,38 @@
+name: trial
+on:
+  push: { branches: ['trial/**'] }
+permissions: { contents: read }
+concurrency: { group: trial, cancel-in-progress: true }
+jobs:
+  trial:
+    name: ${{ matrix.what }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - what: hard-cases
+            run: |
+              bun trial/check.mjs
+              for s in 11 12 13; do echo "pins and seeds $s"; SEED=$s MINUTES=5 bun trial/run.mjs brook 280000 3000; done
+              echo "small window, both"; WALL=170000 TAIL=30000 MINUTES=12 bun trial/run.mjs both 50000 800
+              echo "cold one in ten, both"; COLD=0.1 MINUTES=12 bun trial/run.mjs both 50000 800
+          - what: behind-todays-interface
+            run: |
+              for n in 50000 280000 1000000; do MINUTES=8 bun trial/run.mjs dropin $n 400; done
+              COLD=0.1 MINUTES=8 bun trial/run.mjs dropin 50000 400
+          - what: small-old-messages
+            run: OLD=0.27 MINUTES=30 bun trial/run.mjs both 280000 600
+          - what: best-of-today
+            run: |
+              echo "rewrite 500, epsilon 3000"; REWRITE=500 MINUTES=12 bun trial/run.mjs both 50000 1000
+              echo "rewrite 500, epsilon 300"; REWRITE=500 EPSILON=300 MINUTES=12 bun trial/run.mjs both 50000 1000
+              echo "rewrite 2000, epsilon 300"; REWRITE=2000 EPSILON=300 MINUTES=12 bun trial/run.mjs both 50000 1000
+              echo "another conversation"; SEED=77 MINUTES=12 bun trial/run.mjs both 50000 1000
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      - run: npm i -g bun@1.4.4
+      - run: ${{ matrix.run }}
