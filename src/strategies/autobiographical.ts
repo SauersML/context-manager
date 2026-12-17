@@ -76,7 +76,7 @@ import type {
   CompressionQuarantineBinding, CompressionQuarantineInspection, CompressionQuarantineRecordView,
   CompressionQuarantineReleaseSelection, CompressionQuarantineReleaseResult,
 } from '../types/compression-quarantine.js';
-import { Picker, OverBudgetError, UncoveredDropError, type OverBudgetClearedBy, type OverBudgetDiagnostics, type OverBudgetRawPin, type PickerChunk, type PickerInputs, type PickerResult } from '../adaptive/picker.js';
+import { Picker, accountFrontier, OverBudgetError, UncoveredDropError, type OverBudgetClearedBy, type OverBudgetDiagnostics, type OverBudgetRawPin, type PickerChunk, type PickerInputs, type PickerResult } from '../adaptive/picker.js';
 import { noRoomUnderRequestLimit, requestOverheadContent } from '../request-limit.js';
 import { FlatProfileStrategy } from '../adaptive/strategies/flat-profile.js';
 import { KvStableStrategy } from '../adaptive/strategies/kv-stable.js';
@@ -616,6 +616,15 @@ export const COMBINED_RECALL_SEPARATOR_TEXT = '\n\n---\n\n';
  * adjacency carries it (`separateRecallAnswers`).
  */
 export const RECALL_RESUME_TEXT = '[CM] The conversation resumes.';
+
+/** Says in the context that history is left out there (overBudgetElideOldest). */
+function leftOutNote(messages: number, tokens: number): ContentBlock[] {
+  return [{
+    type: 'text',
+    text: `[CM] ${messages} earlier message${messages === 1 ? ' is' : 's are'} left out here to fit the context window ` +
+      `(about ${Math.max(1, Math.round(tokens / 1000))}k tokens). Nothing is deleted: this part returns once compression makes room.`,
+  }];
+}
 
 /** The message an entry ends on: a composite's last source, or its one source.
  *  For a body the head and the recent window share, that's a recent message. */
@@ -11526,7 +11535,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     positions: Map<string, Int32Array>;
   } | null = null;
 
-  protected assertFullCoverage(entries: ContextEntry[], messages: StoredMessage[], regions?: { headStart: number; headEnd: number; recentStart: number }): void {
+  protected assertFullCoverage(
+    entries: ContextEntry[],
+    messages: StoredMessage[],
+    regions?: { headStart: number; headEnd: number; recentStart: number },
+    leftOut?: ReadonlyMap<MessageId, unknown>,
+  ): void {
     // Coverage by store position: marking is a lookup in the shared position
     // index instead of a set insert per covered id.
     const positionOf = this.positionIndex(messages);
@@ -11535,6 +11549,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       const at = positionOf.get(id);
       if (at !== undefined) covered[at] = 1;
     };
+    if (leftOut) for (const id of leftOut.keys()) mark(id);
     for (const e of entries) {
       const one = (e as { sourceMessageId?: string }).sourceMessageId;
       if (one) mark(one);
@@ -17414,6 +17429,88 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   // Adaptive resolution (picker-driven) path
   // ============================================================================
 
+  /** What the last live compile left out (overBudgetElideOldest): each
+   *  message's planned level and raw tokens then. */
+  private lastElided: ReadonlyMap<MessageId, { level: number; tokens: number }> = new Map();
+
+  /**
+   * What a plan over the hard budget leaves out to come down to the folding
+   * target (overBudgetElideOldest). Raw messages go first, oldest first: they
+   * free the most each, compression summarizes them next, and the folded
+   * history before them stays, cached prefix included. Folded ones go after,
+   * oldest first. A tool call goes with its results, and a raw pin keeps its
+   * whole round, as the newest message does, which the recent window doesn't
+   * hold when it alone outgrows it. What the last compile left out stays out
+   * while the plan fits with it, the grace kept for estimator drift, so that
+   * the cut, and with it the cached prefix, doesn't move at every message; a
+   * message comes back once compression folds it deeper. Undefined when all
+   * this may leave out isn't enough.
+   */
+  private leaveOutToFit(
+    inputs: PickerInputs,
+    messages: readonly StoredMessage[],
+    levelAt: PickerResult['levelAt'],
+    { totalBudget, targetBudget, rejectionBudget = totalBudget }: FoldingBudget,
+  ) {
+    const levelOf = (c: PickerChunk): number => (c.pinned ? 0 : levelAt(c.sequence, c.id));
+    const held = (c: PickerChunk): boolean => this.lastElided.get(c.id)?.level === levelOf(c);
+    const positionOf = this.positionIndex(messages);
+    const answeredAt = new Map<number, number>();
+    for (const call of [...answeredToolCalls(messages).values()].flat()) {
+      const last = Math.max(...call.results.map((r) => positionOf.get(r.message) ?? 0));
+      answeredAt.set(call.message, Math.max(last, answeredAt.get(call.message) ?? 0));
+    }
+    const chunks = [...inputs.chunks].sort((a, b) => a.sequence - b.sequence);
+    const rounds: PickerChunk[][] = [];
+    const folded: PickerChunk[][] = [];
+    let roundEnd = -1;
+    for (const c of chunks) {
+      if (levelOf(c) > 0) {
+        folded.push([c]);
+        continue;
+      }
+      if (c.sequence > roundEnd) rounds.push([]);
+      rounds.at(-1)!.push(c);
+      roundEnd = Math.max(roundEnd, answeredAt.get(c.sequence) ?? c.sequence);
+    }
+    const newest = chunks.filter((c) => !holdsSystemChange(messages[c.sequence]!.content)).at(-1);
+    const free = [...rounds.filter((round) => !round.some((c) => c.pinned || c === newest)), ...folded];
+    const kept = free.filter((unit) => unit.every(held));
+    const order = [...kept, ...free.filter((unit) => !unit.every(held))];
+    const cut = (count: number) => {
+      const left = new Map(order.slice(0, count).flat().map((c) =>
+        [c.id, held(c) ? this.lastElided.get(c.id)! : { level: levelOf(c), tokens: c.rawTokens }]));
+      const sent: PickerInputs = { ...inputs, chunks: inputs.chunks.filter((c) => !left.has(c.id)) };
+      let planTokens = accountFrontier(sent, levelOf).tokens;
+      const notes = new Map<MessageId, ContentBlock[]>();
+      let run: MessageId[] = [];
+      for (const id of [...chunks.map((c) => c.id), '']) {
+        if (left.has(id)) {
+          run.push(id);
+        } else if (run.length > 0) {
+          const note = leftOutNote(run.length, run.reduce((sum, m) => sum + left.get(m)!.tokens, 0));
+          planTokens += this.estimateTokens(note);
+          notes.set(run[0]!, note);
+          run = [];
+        }
+      }
+      const tokens = [...left.values()].reduce((sum, m) => sum + m.tokens, 0);
+      return { left, notes, sent, planTokens, total: { messages: left.size, tokens } };
+    };
+    if (kept.length > 0 && cut(kept.length).planTokens <= totalBudget) return cut(kept.length);
+    const least = cut(order.length).planTokens;
+    if (least > rejectionBudget) return undefined;
+    const target = Math.min(targetBudget, rejectionBudget);
+    const bound = least <= target ? target : rejectionBudget;
+    let lo = kept.length + 1;
+    let hi = order.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (cut(mid).planTokens <= bound) hi = mid; else lo = mid + 1;
+    }
+    return cut(lo);
+  }
+
   /**
    * Select context entries using the adaptive-resolution picker.
    *
@@ -17808,6 +17905,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const levelAt: PickerResult['levelAt'] = typeof result.levelAt === 'function'
       ? result.levelAt
       : (_sequence, id) => result.finalResolutions.get(id) ?? 0;
+    // The last resort: not while the select can still retry at multiplier 1
+    // (dropProvisionalCalibration) or with the summaries this attempt left
+    // out (selectByWindowRule).
+    const leftOut = this.config.overBudgetElideOldest === true && result.finalTokens > rejectionBudget
+      && this.acrossMode !== 'leave' && !this.canDropCalibration()
+      ? this.leaveOutToFit(pickerInputs, messages, levelAt, foldingBudget)
+      : undefined;
+    if (leftOut) this._rs!.leftOut = leftOut.total;
     if (this.config.foldingStrategy === 'kv-unified') {
       // The plan's check runs dry or not, so a dry select refuses what a real
       // compile would; only the draft it builds is a real compile's alone.
@@ -17848,7 +17953,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           }
           repHash = level === 0 ? `raw:${chunk.id}` : `summary:${summaryId}`;
         }
-        if (dryRun) continue;
+        if (dryRun || leftOut?.left.has(chunk.id)) continue;
         const previous = this.kvUnifiedReceipts.leaves.get(chunk.id);
         // An unchanged leaf keeps its receipt object: no allocation, and the
         // chain's diff sees identity before it compares fields.
@@ -17866,7 +17971,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           last.selected.levels === result.levelsBySequence ? last.selected.layout : null;
         this.kvUnifiedDraft = {
           leaves,
-          layout: solvedLayout ?? renderLayout(pickerInputs, summaryTree(), result.finalResolutions),
+          layout: solvedLayout ?? renderLayout(leftOut?.sent ?? pickerInputs, summaryTree(), result.finalResolutions),
           immutablePrefixHash: opts?.kvUnifiedImmutablePrefixHash,
           markerUnitIndices: [],
         };
@@ -17884,7 +17989,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // target and still pass the hard-budget check. Record the plan so rsEnd() can
     // compare it against what was actually committed (its other figures,
     // `_plannedMeta`, once the changes are staged below).
-    this._plannedTokens = result.finalTokens;
+    this._plannedTokens = leftOut?.planTokens ?? result.finalTokens;
     const floorTokens = this.floorTokens(pickerInputs);
     this._plannedFloor = floorTokens === null ? null : { floorTokens, hardBudget: rejectionBudget };
 
@@ -18053,6 +18158,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         budgetTokens: rejectionBudget,
         fits: planFits,
         ...(planFits ? {} : { clearedBy: planClearedBy() }),
+        ...(leftOut ? { leftOut: leftOut.total } : {}),
         exhausted: result.exhausted,
         headTokens,
         tailTokens,
@@ -18070,7 +18176,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // current raw plan feasible and must never authorize an inference.
     // This gate applies to dry and live attempts. selectPath and
     // withRoomForStubs handle retries.
-    if (!planFits) {
+    if (!planFits && !leftOut) {
       // The plan's middle is what's over, priced as the plan priced it, so
       // the pins keeping raw tokens there are named. The refusals after the
       // plan count other things (an emitted prefix, a shard's text alone)
@@ -18139,12 +18245,24 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         },
       });
 
+    /** Whether the plan leaves the message out; the first of a run gives way to the run's note. */
+    const leavesOut = (id: MessageId): boolean => {
+      const content = leftOut?.notes.get(id);
+      if (content) {
+        const tokens = this.estimateTokens(content);
+        entries.push({ index: entries.length, participant: 'Context Manager', content, sourceRelation: 'derived' });
+        totalTokens += tokens;
+        this.rsRaw('middleRaw', tokens, 0);
+      }
+      return leftOut?.left.has(id) === true;
+    };
+
     for (const [segStart, segEnd] of middleSegments) {
     let i = segStart;
     while (i < segEnd && i < messages.length) {
       const msg = messages[i];
-      if (headMessageIds.has(msg.id)) {
-        i++; // sent in the head (headPositions)
+      if (headMessageIds.has(msg.id) || leavesOut(msg.id)) {
+        i++; // sent in the head (headPositions), or left out
         continue;
       }
 
@@ -18248,6 +18366,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         };
 
         for (const shard of shards) {
+          if (leftOut?.left.has(shard.id)) {
+            flushRun();
+            leavesOut(shard.id);
+            continue;
+          }
           const resolution = levelAt(positionOf.get(shard.id) ?? -1, shard.id);
           if (resolution === 0) {
             addRaw(shard);
@@ -18362,7 +18485,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       headStart,
       headEnd,
       recentStart: effectiveRecentStart,
-    });
+    }, leftOut?.left);
     this.postProcessToolEntries(merged);
     // Strip stale images BEFORE placing markers, so they describe the
     // post-strip context the agent actually receives. This selection budgets
@@ -18430,7 +18553,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       );
       // Acceptance keeps no reference without the immutable prefix hash.
       if (this.kvUnifiedDraft.immutablePrefixHash !== undefined) {
-        this.kvUnifiedDraft.render = this.kvUnifiedRenderRecord(merged, this.kvUnifiedDraft.layout, kvUnifiedCheck?.rebuilt ?? null);
+        this.kvUnifiedDraft.render = this.kvUnifiedRenderRecord(merged, this.kvUnifiedDraft.layout, leftOut ? null : kvUnifiedCheck?.rebuilt ?? null);
       }
     }
     this.assertMiddleCoverage();
@@ -18454,6 +18577,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       this._lastFoldDiff = this.logFoldDiff(pickerInputs, middleChunkCount, levelAt, merged, firstChanged);
     }
     if (!dryRun) this.pendingSelectionCause = selectionCause;
+    if (!dryRun) this.lastElided = leftOut?.left ?? new Map();
+    if (leftOut && !dryRun) {
+      this.diag.warn(
+        `[over-budget-elide] plan ${result.finalTokens} > ${rejectionBudget} at L${deepestLevel}: ` +
+          `left out ${leftOut.total.messages} message(s), ${leftOut.total.tokens} tokens raw, for a plan of ${leftOut.planTokens}`,
+      );
+    }
     // Same commit point for the receipt left behind by kv-unified: a real
     // presentation by a non-kv-unified strategy has now succeeded, so that
     // receipt no longer describes the previous turn (#97). Independent of
@@ -19244,6 +19374,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.applyCalibration();
   }
 
+  private canDropCalibration(): boolean {
+    return this._calibrationProvisional !== null && this._calibration > 1 && !this.selectPricing?.limitBound;
+  }
+
   /** The fallback for a provisional multiplier above 1 whose compile was
    *  refused (see CALIBRATION_PRICING_EPOCH): discard it to 1, so the select
    *  can run again, and record the reset; a committing select logs and
@@ -19257,7 +19391,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *  first sample sets it. */
   protected dropProvisionalCalibration(err: OverBudgetError, dryRun: boolean): boolean {
     const provisional = this._calibrationProvisional;
-    if (!provisional || this._calibration <= 1 || this.selectPricing?.limitBound) return false;
+    if (!provisional || !this.canDropCalibration()) return false;
     const current = AutobiographicalStrategy.CALIBRATION_PRICING_EPOCH;
     const discarded = this._calibration;
     const reset: CalibrationReset = { discardedMultiplier: discarded, fromEpoch: provisional.fromEpoch, at: Date.now() };

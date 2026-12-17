@@ -979,6 +979,10 @@ export interface PreviewResult {
    * compression for what the plan's own ops queue.
    */
   clearedBy?: readonly OverBudgetClearedBy[];
+  /** Under `overBudgetElideOldest`: what a compile leaves out to send this
+   *  layout (`RenderStats.leftOut`). `fits` is false then, and the figures
+   *  here are the whole layout's. */
+  leftOut?: LeftOutHistory;
   /** Verbatim head / tail cost, and the foldable middle. */
   headTokens: number;
   tailTokens: number;
@@ -1379,6 +1383,13 @@ export interface CalibrationReset {
   at: number;
 }
 
+/** History a compile left out of the request (`overBudgetElideOldest`): how
+ *  many messages, and their tokens sent raw. The store still holds them. */
+export interface LeftOutHistory {
+  messages: number;
+  tokens: number;
+}
+
 /**
  * Per-render observability stats from a strategy, recorded by a compile as it
  * emits each entry: any compile's from its `CompileResult.renderStats`, the
@@ -1406,6 +1417,10 @@ export interface RenderStats {
     l3: { count: number; tokens: number };
   };
   pending: { chunks: number; merges: number };
+  /** Present when the history didn't fit the hard budget and this compile left
+   *  some of it out (`overBudgetElideOldest`). It went through, but it doesn't
+   *  show that the budget fits: a host should alert as it does on a refusal. */
+  leftOut?: LeftOutHistory;
   /**
    * Sum across all buckets — the rendered context's size as the selection
    * priced it: the adaptive selection prices each message after the image
@@ -2196,6 +2211,20 @@ export interface AutobiographicalConfig {
    * budget, 2026-07-26). Set 0 explicitly for strict enforcement.
    */
   overBudgetGraceRatio?: number;
+
+  /**
+   * When the adaptive plan is over the hard budget and nothing else makes it
+   * fit, leave middle messages out of the request instead of refusing it
+   * (OverBudgetError). Nothing is deleted from the store.
+   *
+   * Raw messages go first, oldest first, then folded ones, down to the folding
+   * target (`compressionSlackRatio`). The head, the recent window, raw pins
+   * and system changes stay, and a tool call goes with its results. A note in
+   * the context says where and how much, and `RenderStats.leftOut` and
+   * `PreviewResult.leftOut` tell the host. A host that doesn't read them takes
+   * such a compile for one that fits. Default false.
+   */
+  overBudgetElideOldest?: boolean;
 
   // --- Live image policy ---
 
