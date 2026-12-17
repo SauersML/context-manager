@@ -1,0 +1,20 @@
+name: trial
+on:
+  push: { branches: ['trial/**'] }
+permissions: { contents: read }
+concurrency: { group: '${{ github.ref }}', cancel-in-progress: true }
+jobs:
+  small-window:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      - run: npm i -g bun@1.4.4
+      - run: |
+          bun trial/check.mjs
+          echo "small window, both"; GAPS=1 WALL=200000 TAIL=30000 MINUTES=12 bun trial/run.mjs both 50000 1000
+          echo "small window too small, both"; WALL=170000 TAIL=30000 MINUTES=12 bun trial/run.mjs both 50000 400
+          echo "small window, stateless"; GAPS=1 WALL=200000 TAIL=30000 MINUTES=5 bun trial/run.mjs dropin 280000 600
+          echo "another look at the large window"; MINUTES=12 bun trial/run.mjs both 50000 1000
+          echo "another whole life"; MINUTES=10 bun trial/run.mjs life 1000000
