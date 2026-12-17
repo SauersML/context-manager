@@ -173,7 +173,7 @@ export class ParetoKvUnifiedPolicySolver {
         const feasibility = this.forest.minimumTokens(options.maxTokens);
         if (!feasibility.feasible) return { feasible: false, feasibility };
         const buffered = gapBearingOwnership || internalHoles;
-        const bound = (error: ApproximationEnvelope) => this.approximationBound(options, normalizePolicy(options.policy), error);
+        const bound = (error: ApproximationEnvelope) => this.approximationBound(options, normalizePolicy(options.policy), error, built?.previous);
         if (options.engine !== 'dag') {
           const subtree = new SubtreeMemoSolver(this.inputs, this.forest, options, buffered, bound, feasibility, evaluator());
           try {
@@ -679,6 +679,8 @@ export class ParetoKvUnifiedPolicySolver {
     options: ExactPolicySolveOptions,
     policy: KvUnifiedWelfarePolicy,
     approximation: ApproximationEnvelope,
+    /** The accepted entries by leaf position, where an evaluator has read them already. */
+    previous?: TerminalPolicyEvaluator['previous'],
   ): number {
     const tokenError = approximation.token;
     const continuityError = approximation.continuity;
@@ -699,17 +701,13 @@ export class ParetoKvUnifiedPolicySolver {
     const cacheSlope = policy.rewriteLambda > 0
       ? policy.rewriteLambda / policy.cacheScale
       : (2 * policy.cacheLambda * maxCache) / (policy.cacheScale ** 2);
-    const maxContinuity = this.leaves.reduce(
-      (total, leaf) => {
-        const previousLevel = options.presentation?.leaves.get(leaf.id)?.level ?? 0;
-        const maxDistance = Math.max(
-          1,
-          ...leaf.availableLevels.map((level) => Math.abs(level - previousLevel)),
-        );
-        return total + leaf.rawTokens * maxDistance;
-      },
-      0,
-    );
+    let maxContinuity = 0;
+    this.leaves.forEach((leaf, i) => {
+      const previousLevel = (previous ? previous[i] : options.presentation?.leaves.get(leaf.id))?.level ?? 0;
+      let maxDistance = 1;
+      for (const level of leaf.availableLevels) maxDistance = Math.max(maxDistance, Math.abs(level - previousLevel));
+      maxContinuity += leaf.rawTokens * maxDistance;
+    });
     const continuitySlope =
       (2 * policy.continuityLambda * maxContinuity) / (policy.continuityScale ** 2);
     const rho =
